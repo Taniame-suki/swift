@@ -20,7 +20,9 @@
 #include <string>
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ExecutionEngine/JITLink/JITLink.h"
 #include "llvm/ExecutionEngine/JITSymbol.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
@@ -34,6 +36,8 @@
 #include "llvm/ExecutionEngine/Orc/Shared/MemoryFlags.h"
 #include "llvm/ExecutionEngine/Orc/TargetProcess/TargetExecutionUtils.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/SILGenRequests.h"
@@ -149,6 +153,102 @@ llvm::orc::ObjectTransformLayer &SwiftJIT::getObjTransformLayer() {
   return J->getObjTransformLayer();
 }
 
+// Register static Swift libraries as ORC definition generators. Dynamic
+// libraries are loaded by Immediate.cpp, but static archives must be made
+// available to the JIT linker explicitly.
+static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
+                                              CompilerInstance &CI) {
+  const auto &IRGenOpts = CI.getInvocation().getIRGenOptions();
+  auto &Ctx = CI.getASTContext();
+
+  SmallVector<LinkLibrary, 4> LinkLibraries(IRGenOpts.LinkLibraries);
+  CI.getMainModule()->collectLinkLibraries(
+      [&](LinkLibrary LinkLib) { LinkLibraries.push_back(LinkLib); });
+
+  auto &JD = JIT.getMainJITDylib();
+  auto &ObjectLayer = JIT.getObjLinkingLayer();
+  llvm::StringSet<> LoadedLibraries;
+
+  for (const auto &LinkLib : LinkLibraries) {
+    if (!LinkLib.isStaticLibrary())
+      continue;
+
+    SmallVector<SmallString<128>, 8> CandidatePaths;
+    const StringRef Name = LinkLib.getName();
+
+    auto AddCandidate = [&](StringRef Directory, StringRef FileName) {
+      SmallString<128> Candidate;
+      if (!Directory.empty()) {
+        Candidate = Directory;
+        llvm::sys::path::append(Candidate, FileName);
+      } else {
+        Candidate = FileName;
+      }
+      CandidatePaths.push_back(std::move(Candidate));
+    };
+
+    auto AddFileName = [&](StringRef Directory, StringRef FileName) {
+      SmallString<128> LibraryName(FileName);
+      if (!llvm::sys::path::has_extension(LibraryName))
+        LibraryName += ".lib";
+      AddCandidate(Directory, LibraryName);
+
+      if (!FileName.starts_with_insensitive("lib")) {
+        SmallString<128> PrefixedName("lib");
+        PrefixedName += LibraryName;
+        AddCandidate(Directory, PrefixedName);
+      }
+    };
+
+    if (llvm::sys::path::has_parent_path(Name)) {
+      AddFileName(/*Directory=*/"", Name);
+    } else {
+      for (const auto &Directory : Ctx.SearchPathOpts.LibrarySearchPaths)
+        AddFileName(Directory, Name);
+      for (const auto &Directory : Ctx.SearchPathOpts.RuntimeLibraryPaths)
+        AddFileName(Directory, Name);
+    }
+
+    bool Found = false;
+    for (const auto &Candidate : CandidatePaths) {
+      if (!llvm::sys::fs::exists(Candidate))
+        continue;
+
+      if (!LoadedLibraries.insert(Candidate).second) {
+        Found = true;
+        break;
+      }
+
+      llvm::orc::StaticLibraryDefinitionGenerator::VisitMembersFunction
+          VisitMembers;
+      if (LinkLib.shouldForceLoad()) {
+        VisitMembers =
+            llvm::orc::StaticLibraryDefinitionGenerator::loadAllObjectFileMembers(
+                ObjectLayer, JD);
+      }
+
+      auto Generator =
+          llvm::orc::StaticLibraryDefinitionGenerator::Load(
+              ObjectLayer, Candidate.c_str(), std::move(VisitMembers));
+      if (!Generator)
+        return Generator.takeError();
+
+      JD.addGenerator(std::move(*Generator));
+      Found = true;
+      break;
+    }
+
+    if (!Found && LinkLib.shouldForceLoad()) {
+      return llvm::createStringError(
+          llvm::inconvertibleErrorCode(),
+          "unable to locate static library '%s' required by the Swift JIT",
+          Name.str().c_str());
+    }
+  }
+
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::unique_ptr<llvm::orc::LLJIT>>
 SwiftJIT::CreateLLJIT(CompilerInstance &CI) {
   llvm::TargetOptions TargetOpt;
@@ -186,6 +286,10 @@ SwiftJIT::CreateLLJIT(CompilerInstance &CI) {
   if (!G)
     return G.takeError();
   (*J)->getMainJITDylib().addGenerator(std::move(*G));
+
+  if (auto Err = addStaticLibraryGenerators(**J, CI))
+    return std::move(Err);
+
   return J;
 }
 
