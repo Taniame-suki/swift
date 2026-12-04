@@ -345,7 +345,8 @@ static void updateImplicitFrameworkSearchPaths(
 
 static void
 setIRGenOutputOptsFromFrontendOptions(IRGenOptions &IRGenOpts,
-                                      const FrontendOptions &FrontendOpts) {
+                                      const FrontendOptions &FrontendOpts,
+                                      const LangOptions &LangOpts) {
   // Set the OutputKind for the given Action.
   IRGenOpts.OutputKind = [](FrontendOptions::ActionType Action) {
     switch (Action) {
@@ -4801,7 +4802,7 @@ bool CompilerInvocation::parseArgs(
   setDefaultInProcessPluginServerPathIfNecessary();
 
   // Now that we've parsed everything, setup some inter-option-dependent state.
-  setIRGenOutputOptsFromFrontendOptions(IRGenOpts, FrontendOpts);
+  setIRGenOutputOptsFromFrontendOptions(IRGenOpts, FrontendOpts, LangOpts);
   setBridgingHeaderFromFrontendOptions(ClangImporterOpts, FrontendOpts);
   computeCXXStdlibOptions(FS);
   computeAArch64TBIOptions();
