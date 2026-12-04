@@ -2,8 +2,9 @@
 //
 // RUN: %target-jit-run %s | %FileCheck %s
 //
+// REQUIRES: executable_test
 // REQUIRES: swift_interpreter
-// REQUIRES: OS=windows
+// REQUIRES: OS=windows-msvc
 
 import Foundation
 
