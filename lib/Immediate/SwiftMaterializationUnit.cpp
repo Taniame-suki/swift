@@ -43,6 +43,7 @@
 #include "swift/AST/LinkLibrary.h"
 #include "swift/AST/Module.h"
 #include "swift/AST/IRGenRequests.h"
+#include "swift/IRGen/Linking.h"
 #include "swift/AST/SILGenRequests.h"
 #include "swift/AST/TBDGenRequests.h"
 #include "swift/ClangImporter/ClangImporter.h"
@@ -156,10 +157,14 @@ llvm::orc::ObjectTransformLayer &SwiftJIT::getObjTransformLayer() {
   return J->getObjTransformLayer();
 }
 
-// Register static Swift libraries as ORC definition generators. Dynamic
-// libraries are loaded by Immediate.cpp, but static archives must be made
-// available to the JIT linker explicitly.
-static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
+// This is an inert replacement for the link-time-only force-load
+// references emitted for dynamically linked modules. Their DLLs are loaded
+// explicitly before the JIT is created.
+static void forceLoadSymbolAnchor() {}
+
+// Register Swift static archives with ORC and satisfy force-load anchors for
+// dynamic libraries, which Immediate.cpp loads into the process explicitly.
+static llvm::Error addLinkLibraryGenerators(llvm::orc::LLJIT &JIT,
                                               CompilerInstance &CI) {
   const auto &IRGenOpts = CI.getInvocation().getIRGenOptions();
   auto &Ctx = CI.getASTContext();
@@ -173,12 +178,24 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
   auto &JD = JIT.getMainJITDylib();
   auto &ObjectLayer = JIT.getObjLinkingLayer();
   llvm::StringSet<> LoadedLibraries;
+  llvm::orc::SymbolMap ForceLoadSymbols;
 
   // Process force-loaded archives first so a duplicate non-force-loaded
   // dependency cannot prevent whole-archive loading.
   for (unsigned Pass = 0; Pass != 2; ++Pass) {
     const bool ForceLoad = Pass == 0;
     for (const auto &LinkLib : LinkLibraries) {
+      if (LinkLib.shouldForceLoad() && !LinkLib.isStaticLibrary()) {
+        // Force-load symbols are link-time anchors. Immediate mode loads
+        // dependent DLLs explicitly, so these symbols do not need to resolve
+        // to an export from the DLL.
+        SmallString<64> ForceLoadName;
+        irgen::encodeForceLoadSymbolName(ForceLoadName, LinkLib.getName());
+        ForceLoadSymbols[JIT.mangleAndIntern(ForceLoadName)] = {
+            llvm::orc::ExecutorAddr::fromPtr(&forceLoadSymbolAnchor),
+            llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
+      }
+
       if (!LinkLib.isStaticLibrary() ||
           LinkLib.shouldForceLoad() != ForceLoad)
         continue;
@@ -257,6 +274,12 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
     }
   }
 
+  if (!ForceLoadSymbols.empty()) {
+    if (auto Err = JD.define(llvm::orc::absoluteSymbols(
+            std::move(ForceLoadSymbols))))
+      return Err;
+  }
+
   return llvm::Error::success();
 }
 
@@ -298,7 +321,7 @@ SwiftJIT::CreateLLJIT(CompilerInstance &CI) {
     return G.takeError();
   (*J)->getMainJITDylib().addGenerator(std::move(*G));
 
-  if (auto Err = addStaticLibraryGenerators(**J, CI))
+  if (auto Err = addLinkLibraryGenerators(**J, CI))
     return std::move(Err);
 
   return J;
