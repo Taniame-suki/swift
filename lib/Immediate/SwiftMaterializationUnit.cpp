@@ -176,82 +176,83 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
 
   // Process force-loaded archives first so a duplicate non-force-loaded
   // dependency cannot prevent whole-archive loading.
-  for (bool ForceLoad : {true, false}) {
+  for (unsigned Pass = 0; Pass != 2; ++Pass) {
+    const bool ForceLoad = Pass == 0;
     for (const auto &LinkLib : LinkLibraries) {
       if (!LinkLib.isStaticLibrary() ||
           LinkLib.shouldForceLoad() != ForceLoad)
         continue;
 
-    SmallVector<SmallString<128>, 8> CandidatePaths;
-    const StringRef Name = LinkLib.getName();
+      SmallVector<SmallString<128>, 8> CandidatePaths;
+      const StringRef Name = LinkLib.getName();
 
-    auto AddCandidate = [&](StringRef Directory, StringRef FileName) {
-      SmallString<128> Candidate;
-      if (!Directory.empty()) {
-        Candidate = Directory;
-        llvm::sys::path::append(Candidate, FileName);
+      auto AddCandidate = [&](StringRef Directory, StringRef FileName) {
+        SmallString<128> Candidate;
+        if (!Directory.empty()) {
+          Candidate = Directory;
+          llvm::sys::path::append(Candidate, FileName);
+        } else {
+          Candidate = FileName;
+        }
+        CandidatePaths.push_back(std::move(Candidate));
+      };
+
+      auto AddFileName = [&](StringRef Directory, StringRef FileName) {
+        SmallString<128> LibraryName(FileName);
+        if (!llvm::sys::path::has_extension(LibraryName))
+          LibraryName += ".lib";
+        AddCandidate(Directory, LibraryName);
+
+        if (!FileName.starts_with_insensitive("lib")) {
+          SmallString<128> PrefixedName("lib");
+          PrefixedName += LibraryName;
+          AddCandidate(Directory, PrefixedName);
+        }
+      };
+
+      if (llvm::sys::path::has_parent_path(Name)) {
+        AddFileName(/*Directory=*/"", Name);
       } else {
-        Candidate = FileName;
+        for (const auto &Directory : Ctx.SearchPathOpts.LibrarySearchPaths)
+          AddFileName(Directory, Name);
+        for (const auto &Directory : Ctx.SearchPathOpts.RuntimeLibraryPaths)
+          AddFileName(Directory, Name);
       }
-      CandidatePaths.push_back(std::move(Candidate));
-    };
 
-    auto AddFileName = [&](StringRef Directory, StringRef FileName) {
-      SmallString<128> LibraryName(FileName);
-      if (!llvm::sys::path::has_extension(LibraryName))
-        LibraryName += ".lib";
-      AddCandidate(Directory, LibraryName);
+      bool Found = false;
+      for (const auto &Candidate : CandidatePaths) {
+        if (!llvm::sys::fs::exists(Candidate))
+          continue;
 
-      if (!FileName.starts_with_insensitive("lib")) {
-        SmallString<128> PrefixedName("lib");
-        PrefixedName += LibraryName;
-        AddCandidate(Directory, PrefixedName);
-      }
-    };
+        if (!LoadedLibraries.insert(Candidate).second) {
+          Found = true;
+          break;
+        }
 
-    if (llvm::sys::path::has_parent_path(Name)) {
-      AddFileName(/*Directory=*/"", Name);
-    } else {
-      for (const auto &Directory : Ctx.SearchPathOpts.LibrarySearchPaths)
-        AddFileName(Directory, Name);
-      for (const auto &Directory : Ctx.SearchPathOpts.RuntimeLibraryPaths)
-        AddFileName(Directory, Name);
-    }
+        llvm::orc::StaticLibraryDefinitionGenerator::VisitMembersFunction
+            VisitMembers;
+        if (ForceLoad) {
+          VisitMembers =
+              llvm::orc::StaticLibraryDefinitionGenerator::
+                  loadAllObjectFileMembers(ObjectLayer, JD);
+        }
 
-    bool Found = false;
-    for (const auto &Candidate : CandidatePaths) {
-      if (!llvm::sys::fs::exists(Candidate))
-        continue;
+        auto Generator =
+            llvm::orc::StaticLibraryDefinitionGenerator::Load(
+                ObjectLayer, Candidate.c_str(), std::move(VisitMembers));
+        if (!Generator)
+          return Generator.takeError();
 
-      if (!LoadedLibraries.insert(Candidate).second) {
+        JD.addGenerator(std::move(*Generator));
         Found = true;
         break;
       }
 
-      llvm::orc::StaticLibraryDefinitionGenerator::VisitMembersFunction
-          VisitMembers;
-      if (ForceLoad) {
-        VisitMembers =
-            llvm::orc::StaticLibraryDefinitionGenerator::
-                loadAllObjectFileMembers(ObjectLayer, JD);
-      }
-
-      auto Generator =
-          llvm::orc::StaticLibraryDefinitionGenerator::Load(
-              ObjectLayer, Candidate.c_str(), std::move(VisitMembers));
-      if (!Generator)
-        return Generator.takeError();
-
-      JD.addGenerator(std::move(*Generator));
-      Found = true;
-      break;
-    }
-
       if (!Found && ForceLoad) {
-      return llvm::createStringError(
-          llvm::inconvertibleErrorCode(),
-          "unable to locate static library '%s' required by the Swift JIT",
-          Name.str().c_str());
+        return llvm::createStringError(
+            llvm::inconvertibleErrorCode(),
+            "unable to locate static library '%s' required by the Swift JIT",
+            Name.str().c_str());
       }
     }
   }
