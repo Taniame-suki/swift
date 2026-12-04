@@ -92,6 +92,13 @@ void *swift::immediate::loadSwiftRuntime(ArrayRef<std::string>
 
 static bool tryLoadLibrary(LinkLibrary linkLib,
                            SearchPathOptions searchPathOpts) {
+#if defined(_WIN32)
+  // Static archives are registered with ORC by SwiftJIT. They cannot be
+  // loaded with LoadLibrary, which only accepts DLLs.
+  if (linkLib.isStaticLibrary())
+    return true;
+#endif
+
   llvm::SmallString<128> path = linkLib.getName();
 
   // If we have an absolute or relative path, just try to load it now.
