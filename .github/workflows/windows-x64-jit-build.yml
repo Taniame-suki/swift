@@ -1,0 +1,164 @@
+name: Windows x64 Swift JIT build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-jit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Swift x64 and validate Foundation JIT
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 360
+
+    steps:
+      - name: Prepare S drive and check build prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'SwiftBuild'
+          New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
+
+          if (Get-PSDrive -Name S -ErrorAction SilentlyContinue) {
+            subst.exe S: /D
+          }
+          subst.exe S: $buildRoot
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not map the required S: build drive.'
+          }
+
+          New-Item -ItemType Directory -Force -Path 'S:\SourceCache' | Out-Null
+
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='S:'"
+          $freeGB = [math]::Round($disk.FreeSpace / 1GB, 1)
+          $memoryGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          $cpuCount = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+
+          Write-Host "Runner: $env:COMPUTERNAME"
+          Write-Host "Free disk on S:: $freeGB GB"
+          Write-Host "RAM: $memoryGB GB"
+          Write-Host "Logical processors: $cpuCount"
+
+          if ($freeGB -lt 80) {
+            throw "At least 80 GB free disk space is required; found $freeGB GB."
+          }
+          if ($memoryGB -lt 12) {
+            throw "At least 12 GB RAM is recommended; found $memoryGB GB."
+          }
+
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+          git --version
+          python --version
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (!(Test-Path $vswhere)) {
+            throw 'Visual Studio 2022 Build Tools were not found (vswhere.exe missing).'
+          }
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) {
+            throw 'MSVC x64 build tools are missing from Visual Studio 2022 or newer.'
+          }
+
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          if (!(Test-Path $sdkRoot) -or !(Get-ChildItem $sdkRoot -Directory -ErrorAction SilentlyContinue)) {
+            throw 'A Windows 10/11 SDK is required.'
+          }
+
+          Write-Host 'Build prerequisites look usable.'
+
+      - name: Clone Swift source at the workflow commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'S:\SourceCache\swift'
+
+          if (Test-Path $repo) {
+            Remove-Item -Recurse -Force $repo
+          }
+
+          git clone --no-checkout --filter=blob:none https://github.com/Taniame-suki/swift.git $repo
+          if ($LASTEXITCODE -ne 0) { throw 'Swift clone failed.' }
+
+          git -C $repo fetch --depth=1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the workflow commit.' }
+
+          git -C $repo checkout --detach $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check out the workflow commit.' }
+
+          git -C $repo rev-parse HEAD
+
+      - name: Clone matching Swift dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location 'S:\SourceCache\swift'
+
+          python .\utils\update-checkout --clone --scheme main --reset-to-remote --skip-repository swift
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Swift dependency checkout failed.'
+          }
+
+      - name: Build Windows x64 toolchain and Foundation tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location 'S:\SourceCache\swift'
+
+          & .\utils\build.cmd -Windows -WindowsSDKArchitectures X64 -WindowsSDKLinkModes dynamic -Test foundation -Summary
+          if ($LASTEXITCODE -ne 0) {
+            throw "Swift Windows build or Foundation tests failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Run Foundation JIT smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $toolchainRoot = 'S:\Program Files\Swift'
+          $swift = Join-Path $toolchainRoot 'usr\bin\swift.exe'
+          if (!(Test-Path $swift)) {
+            throw "Built Swift driver was not found at $swift."
+          }
+
+          $env:PATH = "$(Join-Path $toolchainRoot 'usr\bin');$env:PATH"
+
+          $source = @'
+          import Foundation
+
+          let words = ["Swift", "Foundation", "JIT"]
+          let message = words.joined(separator: " ")
+          print(message)
+
+          let file = URL(fileURLWithPath: NSTemporaryDirectory())
+              .appendingPathComponent("swift-foundation-jit-check.txt")
+          try message.write(to: file, atomically: true, encoding: .utf8)
+          print(try String(contentsOf: file, encoding: .utf8))
+          '@
+
+          $scriptPath = 'S:\swift-foundation-jit-check.swift'
+          Set-Content -Path $scriptPath -Value $source -Encoding utf8NoBOM
+
+          & $swift -swift-version 6 $scriptPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Foundation JIT smoke test failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload built Swift toolchain
+        if: success()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: swift-windows-x64-jit-${{ github.sha }}
+          path: |
+            S:\Program Files\Swift\usr
+            S:\Library
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
