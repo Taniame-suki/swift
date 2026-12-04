@@ -372,6 +372,13 @@ setIRGenOutputOptsFromFrontendOptions(IRGenOptions &IRGenOpts,
     IRGenOpts.UseJIT = true;
     IRGenOpts.DebugInfoLevel = IRGenDebugInfoLevel::Normal;
     IRGenOpts.DebugInfoFormat = IRGenDebugInfoFormat::DWARF;
+
+    // Force-load symbols are linker directives used to pull members from
+    // static libraries. The Windows JIT resolves dependencies from loaded
+    // runtime DLLs instead of invoking the static linker, so these synthetic
+    // imports must not be emitted into JIT-generated modules.
+    if (LangOpts.Target.isOSWindows())
+      IRGenOpts.DisableForceLoadSymbols = true;
   }
 }
 
