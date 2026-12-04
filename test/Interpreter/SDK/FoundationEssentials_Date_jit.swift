@@ -1,0 +1,13 @@
+// Regression test for FoundationEssentials symbols in the Windows JIT.
+//
+// RUN: %target-jit-run %s | %FileCheck %s
+//
+// REQUIRES: swift_interpreter
+// REQUIRES: OS=windows
+
+import Foundation
+
+let date = Date(timeIntervalSince1970: 0)
+print(date.timeIntervalSince1970)
+
+// CHECK: 0.0
