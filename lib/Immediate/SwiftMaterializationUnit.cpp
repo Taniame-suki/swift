@@ -160,6 +160,8 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
                                               CompilerInstance &CI) {
   const auto &IRGenOpts = CI.getInvocation().getIRGenOptions();
   auto &Ctx = CI.getASTContext();
+  if (!Ctx.LangOpts.Target.isOSWindows())
+    return llvm::Error::success();
 
   SmallVector<LinkLibrary, 4> LinkLibraries(IRGenOpts.LinkLibraries);
   CI.getMainModule()->collectLinkLibraries(
