@@ -103,7 +103,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location 'S:\SourceCache\swift'
+          Set-Location 'S:\SourceCache\SwiftJIT\swift'
 
           python .\utils\update-checkout --clone --scheme main --reset-to-remote --skip-repository swift
           if ($LASTEXITCODE -ne 0) {
@@ -114,7 +114,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location 'S:\SourceCache\swift'
+          Set-Location 'S:\SourceCache\SwiftJIT\swift'
 
           & .\utils\build.cmd -SourceCache 'S:\SourceCache\SwiftJIT' -BinaryCache 'S:\BinaryCache\SwiftJIT' -ArtifactCache 'S:\ArtifactCache\SwiftJIT' -BuildRoot 'S:\SwiftJITBuildRoot' -Windows -WindowsSDKArchitectures X64 -WindowsSDKLinkModes dynamic -Test foundation -Summary
           if ($LASTEXITCODE -ne 0) {
