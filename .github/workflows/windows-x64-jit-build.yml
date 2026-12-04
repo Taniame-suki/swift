@@ -25,18 +25,23 @@ jobs:
           $buildRoot = Join-Path $env:RUNNER_TEMP 'SwiftBuild'
           New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
 
-          if (Get-PSDrive -Name S -ErrorAction SilentlyContinue) {
-            subst.exe S: /D
-          }
-          subst.exe S: $buildRoot
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Could not map the required S: build drive.'
+          if (!(Get-PSDrive -Name S -ErrorAction SilentlyContinue)) {
+            subst.exe S: $buildRoot
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Could not map the required S: build drive.'
+            }
+          } else {
+            Write-Host 'Using the existing S: drive without changing its mapping.'
           }
 
-          New-Item -ItemType Directory -Force -Path 'S:\SourceCache' | Out-Null
+          $sourceCache = 'S:\SourceCache\SwiftJIT'
+          New-Item -ItemType Directory -Force -Path $sourceCache | Out-Null
+          New-Item -ItemType Directory -Force -Path 'S:\BinaryCache\SwiftJIT' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'S:\ArtifactCache\SwiftJIT' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'S:\SwiftJITBuildRoot' | Out-Null
 
-          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='S:'"
-          $freeGB = [math]::Round($disk.FreeSpace / 1GB, 1)
+          $drive = Get-PSDrive -Name S
+          $freeGB = [math]::Round($drive.Free / 1GB, 1)
           $memoryGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
           $cpuCount = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
 
@@ -77,7 +82,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = 'S:\SourceCache\swift'
+          $repo = 'S:\SourceCache\SwiftJIT\swift'
 
           if (Test-Path $repo) {
             Remove-Item -Recurse -Force $repo
@@ -111,7 +116,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Set-Location 'S:\SourceCache\swift'
 
-          & .\utils\build.cmd -Windows -WindowsSDKArchitectures X64 -WindowsSDKLinkModes dynamic -Test foundation -Summary
+          & .\utils\build.cmd -SourceCache 'S:\SourceCache\SwiftJIT' -BinaryCache 'S:\BinaryCache\SwiftJIT' -ArtifactCache 'S:\ArtifactCache\SwiftJIT' -BuildRoot 'S:\SwiftJITBuildRoot' -Windows -WindowsSDKArchitectures X64 -WindowsSDKLinkModes dynamic -Test foundation -Summary
           if ($LASTEXITCODE -ne 0) {
             throw "Swift Windows build or Foundation tests failed with exit code $LASTEXITCODE."
           }
@@ -121,7 +126,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $toolchainRoot = 'S:\Program Files\Swift'
+          $toolchainRoot = 'S:\SwiftJITBuildRoot\Program Files\Swift'
           $swift = Join-Path $toolchainRoot 'usr\bin\swift.exe'
           if (!(Test-Path $swift)) {
             throw "Built Swift driver was not found at $swift."
@@ -142,7 +147,7 @@ jobs:
           print(try String(contentsOf: file, encoding: .utf8))
           '@
 
-          $scriptPath = 'S:\swift-foundation-jit-check.swift'
+          $scriptPath = 'S:\SwiftJITBuildRoot\swift-foundation-jit-check.swift'
           Set-Content -Path $scriptPath -Value $source -Encoding utf8NoBOM
 
           & $swift -swift-version 6 $scriptPath
@@ -157,8 +162,8 @@ jobs:
         with:
           name: swift-windows-x64-jit-${{ github.sha }}
           path: |
-            S:\Program Files\Swift\usr
-            S:\Library
+            S:\SwiftJITBuildRoot\Program Files\Swift\usr
+            S:\SwiftJITBuildRoot\Library
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
