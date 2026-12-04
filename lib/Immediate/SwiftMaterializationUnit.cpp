@@ -180,22 +180,25 @@ static llvm::Error addLinkLibraryGenerators(llvm::orc::LLJIT &JIT,
   llvm::StringSet<> LoadedLibraries;
   llvm::orc::SymbolMap ForceLoadSymbols;
 
+  // Force-load symbols are link-time anchors. Immediate mode loads
+  // dependent DLLs explicitly, so these symbols do not need to resolve to an
+  // export from the DLL.
+  for (const auto &LinkLib : LinkLibraries) {
+    if (!LinkLib.shouldForceLoad() || LinkLib.isStaticLibrary())
+      continue;
+
+    SmallString<64> ForceLoadName;
+    irgen::encodeForceLoadSymbolName(ForceLoadName, LinkLib.getName());
+    ForceLoadSymbols[JIT.mangleAndIntern(ForceLoadName)] = {
+        llvm::orc::ExecutorAddr::fromPtr(&forceLoadSymbolAnchor),
+        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
+  }
+
   // Process force-loaded archives first so a duplicate non-force-loaded
   // dependency cannot prevent whole-archive loading.
   for (unsigned Pass = 0; Pass != 2; ++Pass) {
     const bool ForceLoad = Pass == 0;
     for (const auto &LinkLib : LinkLibraries) {
-      if (LinkLib.shouldForceLoad() && !LinkLib.isStaticLibrary()) {
-        // Force-load symbols are link-time anchors. Immediate mode loads
-        // dependent DLLs explicitly, so these symbols do not need to resolve
-        // to an export from the DLL.
-        SmallString<64> ForceLoadName;
-        irgen::encodeForceLoadSymbolName(ForceLoadName, LinkLib.getName());
-        ForceLoadSymbols[JIT.mangleAndIntern(ForceLoadName)] = {
-            llvm::orc::ExecutorAddr::fromPtr(&forceLoadSymbolAnchor),
-            llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-      }
-
       if (!LinkLib.isStaticLibrary() ||
           LinkLib.shouldForceLoad() != ForceLoad)
         continue;
