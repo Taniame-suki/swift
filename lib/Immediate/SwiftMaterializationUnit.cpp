@@ -39,6 +39,9 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 
+#include "swift/AST/ASTContext.h"
+#include "swift/AST/LinkLibrary.h"
+#include "swift/AST/Module.h"
 #include "swift/AST/IRGenRequests.h"
 #include "swift/AST/SILGenRequests.h"
 #include "swift/AST/TBDGenRequests.h"
@@ -171,9 +174,13 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
   auto &ObjectLayer = JIT.getObjLinkingLayer();
   llvm::StringSet<> LoadedLibraries;
 
-  for (const auto &LinkLib : LinkLibraries) {
-    if (!LinkLib.isStaticLibrary())
-      continue;
+  // Process force-loaded archives first so a duplicate non-force-loaded
+  // dependency cannot prevent whole-archive loading.
+  for (bool ForceLoad : {true, false}) {
+    for (const auto &LinkLib : LinkLibraries) {
+      if (!LinkLib.isStaticLibrary() ||
+          LinkLib.shouldForceLoad() != ForceLoad)
+        continue;
 
     SmallVector<SmallString<128>, 8> CandidatePaths;
     const StringRef Name = LinkLib.getName();
@@ -223,10 +230,10 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
 
       llvm::orc::StaticLibraryDefinitionGenerator::VisitMembersFunction
           VisitMembers;
-      if (LinkLib.shouldForceLoad()) {
+      if (ForceLoad) {
         VisitMembers =
-            llvm::orc::StaticLibraryDefinitionGenerator::loadAllObjectFileMembers(
-                ObjectLayer, JD);
+            llvm::orc::StaticLibraryDefinitionGenerator::
+                loadAllObjectFileMembers(ObjectLayer, JD);
       }
 
       auto Generator =
@@ -240,11 +247,12 @@ static llvm::Error addStaticLibraryGenerators(llvm::orc::LLJIT &JIT,
       break;
     }
 
-    if (!Found && LinkLib.shouldForceLoad()) {
+      if (!Found && ForceLoad) {
       return llvm::createStringError(
           llvm::inconvertibleErrorCode(),
           "unable to locate static library '%s' required by the Swift JIT",
           Name.str().c_str());
+      }
     }
   }
 
